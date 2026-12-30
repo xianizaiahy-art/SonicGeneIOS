@@ -1,0 +1,355 @@
+name: Sonic Generations only - IPA + separate RomFS (No-BC)
+
+on:
+  workflow_dispatch:
+    inputs:
+      merge_upstream:
+        description: "EXPERIMENTAL: merge the latest upstream nxnative into the no-bc branch before building (keeps the fork's side on conflicts)"
+        type: boolean
+        default: false
+      bc_astc_mode:
+        description: "BC texture mode. all = BC1-3 as ASTC (default, least memory), bc1 = only BC1 as ASTC, 0 = decompress everything (uses more memory)"
+        type: choice
+        default: "all"
+        options:
+          - all
+          - bc1
+          - "0"
+      romfs_mode:
+        description: "separate = small IPA + the game files as extra file(s) (RomFS image). bundle = everything inside the IPA (about 19 GB)."
+        type: choice
+        default: "separate"
+        options:
+          - separate
+          - bundle
+      upload_gofile:
+        description: "Also upload the IPA and RomFS image(s) to GoFile and print the links."
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  GAME_NAME: Sonic_Generations
+  EXPECTED_DLC_COUNT: "2"
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out NXNative No-BC
+        uses: actions/checkout@v4
+        with:
+          repository: mianmuhammadse/nxnative
+          ref: no-bc
+          path: nxnative
+          fetch-depth: 0
+
+      - name: Merge latest upstream (experimental)
+        if: ${{ inputs.merge_upstream }}
+        working-directory: nxnative
+        run: |
+          set -euo pipefail
+          git config user.email ci@example.com
+          git config user.name ci
+          git remote add upstream https://github.com/seedds/nxnative.git
+          git fetch --quiet upstream
+          git remote set-head upstream -a
+          echo "Before merge:"
+          git log -1 --format='  %h %cd %s' --date=short
+          git merge --no-edit -X ours upstream/HEAD
+          echo "After merge (upstream is at):"
+          git log -1 --format='  %h %cd %s' --date=short upstream/HEAD
+
+      - name: Check available disk space
+        run: df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          xcodebuild -version
+          xcodebuild -downloadComponent MetalToolchain
+          brew update
+          brew install python@3.12 xcodegen zstd glslang
+          echo "$(brew --prefix python@3.12)/bin" >> "$GITHUB_PATH"
+
+      - name: Free up disk space
+        run: |
+          set +e
+          echo "=== Before cleanup ==="
+          df -h /
+          for x in /Applications/Xcode*.app; do
+            if [ "$x" != "/Applications/Xcode_27.2.app" ]; then
+              echo "Removing $x"
+              sudo rm -rf "$x"
+            fi
+          done
+          xcrun simctl runtime delete all
+          xcrun simctl delete all
+          sudo rm -rf "$HOME/Library/Developer/CoreSimulator"
+          sudo rm -rf "$HOME/Library/Android"
+          sudo rm -rf "$HOME/.dotnet" /usr/local/share/dotnet
+          sudo rm -rf "$HOME/hostedtoolcache"
+          sudo rm -rf "$HOME/Library/Caches"/*
+          brew cleanup -s
+          rm -rf "$(brew --cache)"
+          echo "=== After cleanup ==="
+          df -h /
+          exit 0
+
+      - name: Stop early if there is not enough disk
+        run: |
+          AVAIL_KB="$(df -k / | tail -1 | awk '{print $4}')"
+          AVAIL_GB=$((AVAIL_KB / 1048576))
+          echo "Free disk after cleanup: ${AVAIL_GB} GB"
+          if [ "$AVAIL_GB" -lt 45 ]; then
+            echo "Not enough free disk (${AVAIL_GB} GB, need 45 GB). Stopping now so you do not wait for a late failure."
+            exit 1
+          fi
+
+      - name: Install Python dependencies
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/nx-venv"
+          "$RUNNER_TEMP/nx-venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/nx-venv/bin/python" -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic backports.zstd gdown
+
+      - name: Set the no-BC texture mode in the source
+        if: ${{ inputs.bc_astc_mode != 'all' }}
+        working-directory: nxnative
+        env:
+          BC_MODE: ${{ inputs.bc_astc_mode }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
+          import os
+          mode = os.environ["BC_MODE"]
+          n = {"0": 0, "bc1": 1, "all": 2}[mode]
+          p = "dm/gfx/nvn/nvn_mtl.m"
+          s = open(p, encoding="utf-8").read()
+          old = '!e || !*e || !strcmp(e, "all") ? 2 :'
+          new = '!e || !*e ? %d : !strcmp(e, "all") ? 2 :' % n
+          assert s.count(old) == 1, "pattern not found exactly once: %d" % s.count(old)
+          open(p, "w", encoding="utf-8").write(s.replace(old, new))
+          print("Default no-BC mode set to:", mode)
+          PY
+          echo "=== Patched line ==="
+          grep -n 'getenv("DM_NO_BC_ASTC")' dm/gfx/nvn/nvn_mtl.m
+
+      - name: Download base, update, Modern & Classic Sonic DLCs, and keys
+        env:
+          BASE_URL: ${{ secrets.SONIC_SHADOW_GENS_BASE_NSP_URL }}
+          UPDATE_URL: ${{ secrets.SONIC_SHADOW_GENS_UPDATE_NSP_URL }}
+          DLC_FOLDER_URL: ${{ secrets.SONIC_SHADOW_GENS_DLC_FOLDER_URL }}
+          PROD_KEYS: ${{ secrets.PROD_KEYS }}
+        run: |
+          set -euo pipefail
+          GAME_DIR="$RUNNER_TEMP/sonic_shadow_gens"
+          DLC_DIR="$RUNNER_TEMP/sonic_shadow_gens-dlc-download"
+          mkdir -p "$GAME_DIR" "$DLC_DIR"
+
+          fetch() {
+            local url="$1" out="$2" try
+            for try in 1 2 3; do
+              echo "Download attempt $try for $(basename "$out")"
+              rm -f "$out"
+              if "$RUNNER_TEMP/nx-venv/bin/gdown" "$url" -O "$out"; then
+                return 0
+              fi
+              echo "Attempt $try failed."
+              if [ "$try" -lt 3 ]; then sleep 60; fi
+            done
+            echo "Download failed after 3 attempts for $(basename "$out")"
+            return 1
+          }
+
+          for name in BASE_URL PROD_KEYS; do
+            test -n "${!name}" || { echo "Missing required secret: $name"; exit 1; }
+          done
+
+          fetch "$BASE_URL" "$GAME_DIR/Sonic_Shadow_Gens_Base.nsp"
+
+          EXPECTED_TOTAL=1
+          if [ -n "$UPDATE_URL" ]; then
+            fetch "$UPDATE_URL" "$GAME_DIR/Sonic_Shadow_Gens_Update.nsp"
+            test -s "$GAME_DIR/Sonic_Shadow_Gens_Update.nsp"
+            EXPECTED_TOTAL=2
+          else
+            echo "No update URL provided, building base game only."
+          fi
+
+          if [ "$EXPECTED_DLC_COUNT" -gt 0 ]; then
+            test -n "$DLC_FOLDER_URL" || { echo "Missing required secret: SONIC_SHADOW_GENS_DLC_FOLDER_URL"; exit 1; }
+            "$RUNNER_TEMP/nx-venv/bin/gdown" --folder "$DLC_FOLDER_URL" -O "$DLC_DIR"
+
+            DLC_COUNT="$(find "$DLC_DIR" -type f -iname '*.nsp' | wc -l | tr -d ' ')"
+            echo "DLC NSP files found: $DLC_COUNT"
+            test "$DLC_COUNT" = "$EXPECTED_DLC_COUNT" || {
+              echo "Expected $EXPECTED_DLC_COUNT DLC NSP files (Modern Sonic Adventure Legacy Skin & Classic Sonic Jam Legacy Skin), found $DLC_COUNT."
+              exit 1
+            }
+            find "$DLC_DIR" -type f -iname '*.nsp' -exec cp {} "$GAME_DIR/" \;
+            EXPECTED_TOTAL=$((EXPECTED_TOTAL + EXPECTED_DLC_COUNT))
+          fi
+
+          for f in "$GAME_DIR"/*.nsp; do
+            if [ "$(head -c 4 "$f")" != "PFS0" ]; then
+              echo "NOT A VALID NSP (probably a Drive error page): $f"
+              exit 1
+            fi
+          done
+
+          printf '%s' "$PROD_KEYS" > "$RUNNER_TEMP/prod.keys"
+          TOTAL_COUNT="$(find "$GAME_DIR" -maxdepth 1 -type f -iname '*.nsp' | wc -l | tr -d ' ')"
+          echo "Total NSP files prepared: $TOTAL_COUNT"
+          test "$TOTAL_COUNT" = "$EXPECTED_TOTAL"
+          test -s "$GAME_DIR/Sonic_Shadow_Gens_Base.nsp"
+          test -s "$RUNNER_TEMP/prod.keys"
+          ls -lh "$GAME_DIR"
+          df -h /
+
+      - name: Build unsigned Sonic Generations IPA (program 1 only, no Shadow Generations)
+        working-directory: nxnative
+        env:
+          DM_NO_BC_ASTC: ${{ inputs.bc_astc_mode }}
+          ROMFS_MODE: ${{ inputs.romfs_mode }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/nx-venv/bin/python" scripts/build_ipa_from_nsp.py "$RUNNER_TEMP/sonic_shadow_gens" -k "$RUNNER_TEMP/prod.keys" --allow-other-metal --program 1 --romfs "$ROMFS_MODE" --keep-extracted -o "$RUNNER_TEMP/Sonic-Generations.ipa"
+
+      - name: Report build results
+        if: always()
+        run: |
+          set +e +o pipefail
+          GAME_DIR="$RUNNER_TEMP/sonic_shadow_gens"
+          IPA="$RUNNER_TEMP/Sonic-Generations.ipa"
+          echo "=== Disk space now ==="
+          df -h /
+          echo "=== Input NSP sizes ==="
+          ls -lh "$GAME_DIR"/*.nsp
+          echo "=== Output IPA ==="
+          ls -lh "$IPA" || echo "No IPA produced"
+          echo "=== Biggest folders in the build directory ==="
+          du -sh "$GAME_DIR"/* 2>/dev/null | sort -h | tail -10
+          echo "=== Shader, texture, error and failure lines in build logs ==="
+          find "$GAME_DIR" -path '*_build/logs/*' -type f -exec grep -iHE 'shader.*(fail|error)|texture.*(fail|error|unsupported)|error:|failed|skipped|unreadable' {} + | head -150
+          exit 0
+
+      # With romfs_mode = separate the game files stay out of the IPA. This lists
+      # every RomFS image the build left and gives each its own name. This build is
+      # Sonic Generations only, so there should be one.
+      - name: Find the RomFS image(s)
+        id: romfs
+        if: ${{ always() && inputs.romfs_mode == 'separate' }}
+        run: |
+          set +e
+          OUT="$RUNNER_TEMP/romfs-out"
+          mkdir -p "$OUT"
+          n=0
+          while IFS= read -r img; do
+            sz=$(stat -f%z "$img" 2>/dev/null || stat -c%s "$img")
+            echo "Found: $img ($sz bytes)"
+            [ "$sz" -gt 50000000 ] || continue
+            case "$img" in
+              */romfs_programs/*|*/programs/*) name="romfs_$(basename "$(dirname "$(dirname "$img")")")_$(basename "$img")" ;;
+              *) name="romfs.img" ;;
+            esac
+            if [ -e "$OUT/$name" ]; then name="romfs_extra_$n.img"; fi
+            ln -f "$img" "$OUT/$name" 2>/dev/null || cp "$img" "$OUT/$name"
+            n=$((n + 1))
+          done < <(find "$RUNNER_TEMP/sonic_shadow_gens" -path '*_build/*' -name '*.img' -type f 2>/dev/null | sort)
+          echo "Images kept: $n"
+          ls -lh "$OUT"
+          if [ "$n" -gt 0 ]; then echo "found=true" >> "$GITHUB_OUTPUT"; else echo "::warning::No RomFS image found (the build may have failed before it was made)."; fi
+          exit 0
+
+      - name: Upload IPA to GoFile
+        id: gofile
+        if: ${{ always() && inputs.upload_gofile }}
+        continue-on-error: true
+        env:
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+        run: |
+          set -euo pipefail
+          IPA="$RUNNER_TEMP/Sonic-Generations.ipa"
+          test -s "$IPA" || { echo "No IPA to upload"; exit 1; }
+          ls -lh "$IPA"
+          if [ -n "${GOFILE_TOKEN:-}" ]; then
+            curl --fail --retry 3 --retry-all-errors -H "Authorization: Bearer $GOFILE_TOKEN" -F "file=@$IPA" https://upload.gofile.io/uploadfile -o "$RUNNER_TEMP/gofile.json"
+          else
+            curl --fail --retry 3 --retry-all-errors -F "file=@$IPA" https://upload.gofile.io/uploadfile -o "$RUNNER_TEMP/gofile.json"
+          fi
+          python3 - "$RUNNER_TEMP/gofile.json" <<'PYCODE'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          assert d.get("status") == "ok", d
+          print("IPA DOWNLOAD PAGE:", d["data"]["downloadPage"])
+          PYCODE
+
+      - name: Upload RomFS image(s) to GoFile
+        id: gofile_romfs
+        if: ${{ always() && inputs.upload_gofile && inputs.romfs_mode == 'separate' && steps.romfs.outputs.found == 'true' }}
+        continue-on-error: true
+        env:
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+        run: |
+          set -euo pipefail
+          for IMG in "$RUNNER_TEMP"/romfs-out/*.img; do
+            echo "Uploading $(basename "$IMG")"
+            ls -lh "$IMG"
+            if [ -n "${GOFILE_TOKEN:-}" ]; then
+              curl --fail --retry 3 --retry-all-errors -H "Authorization: Bearer $GOFILE_TOKEN" -F "file=@$IMG" https://upload.gofile.io/uploadfile -o "$RUNNER_TEMP/gofile_romfs.json"
+            else
+              curl --fail --retry 3 --retry-all-errors -F "file=@$IMG" https://upload.gofile.io/uploadfile -o "$RUNNER_TEMP/gofile_romfs.json"
+            fi
+            python3 - "$RUNNER_TEMP/gofile_romfs.json" "$(basename "$IMG")" <<'PYCODE'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          assert d.get("status") == "ok", d
+          print("ROMFS DOWNLOAD PAGE for", sys.argv[2] + ":", d["data"]["downloadPage"])
+          PYCODE
+          done
+
+      - name: What to do with the files
+        if: ${{ always() && inputs.romfs_mode == 'separate' }}
+        run: |
+          {
+            echo "## Install: IPA + RomFS"
+            echo ""
+            echo "1. Install the IPA with SideStore or LiveContainer, as usual."
+            echo "2. Download romfs.img (the main game files, the biggest one) from the GoFile link in the RomFS upload step."
+            echo "3. In the Files app, MOVE romfs.img into the game app's Documents folder (LiveContainer: On My iPhone > LiveContainer > Data > Application > the game's folder > Documents)."
+            echo "4. Start the game. You do this once per game version."
+            echo ""
+            echo "This build is Sonic Generations only (program 1 of the cartridge): no Shadow Generations and no game menu. It shares its save folder with the full game, as nxnative's notes say. If it says its game files are missing, tell me what the log says."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload RomFS image(s) as artifact (only if GoFile failed)
+        if: ${{ always() && inputs.romfs_mode == 'separate' && steps.romfs.outputs.found == 'true' && steps.gofile_romfs.outcome != 'success' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonic-shadow-gens-romfs
+          path: ${{ runner.temp }}/romfs-out/*.img
+          compression-level: 0
+          retention-days: 2
+
+      - name: Upload unsigned IPA and build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonic-shadow-gens-unsigned-ipa
+          path: |
+            ${{ runner.temp }}/Sonic-Generations.ipa
+            ${{ runner.temp }}/sonic_shadow_gens/*_build/logs/**
+            ${{ runner.temp }}/sonic_shadow_gens/*_build/profile/**
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Remove temporary keys
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/prod.keys"
+          rm -rf "${RUNNER_TEMP:?}/romfs-out"

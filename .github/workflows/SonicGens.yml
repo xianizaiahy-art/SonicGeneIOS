@@ -22,6 +22,14 @@ on:
         options:
           - separate
           - bundle
+      fps_row:
+        description: "Add the Frame rate row (30 / 60 fps) and the Frame generation row to the Sonic Generations launcher. Untick to build exactly as before."
+        type: boolean
+        default: true
+      install_dlc:
+        description: "Install the 2 DLCs (Modern and Classic skin) from the SONIC_SHADOW_GENS_DLC_FOLDER_URL folder. Untick to build without DLC."
+        type: boolean
+        default: true
       upload_gofile:
         description: "Also upload the IPA and RomFS image(s) to GoFile and print the links."
         type: boolean
@@ -32,7 +40,7 @@ permissions:
 
 env:
   GAME_NAME: Sonic_Generations
-  EXPECTED_DLC_COUNT: "2"
+  EXPECTED_DLC_COUNT: ${{ inputs.install_dlc && '2' || '0' }}
 
 jobs:
   build:
@@ -138,7 +146,7 @@ jobs:
           echo "=== Patched line ==="
           grep -n 'getenv("DM_NO_BC_ASTC")' dm/gfx/nvn/nvn_mtl.m
 
-      - name: Download base, update, Modern & Classic Sonic DLCs, and keys
+      - name: Download base, update, DLCs and keys
         env:
           BASE_URL: ${{ secrets.SONIC_SHADOW_GENS_BASE_NSP_URL }}
           UPDATE_URL: ${{ secrets.SONIC_SHADOW_GENS_UPDATE_NSP_URL }}
@@ -181,13 +189,13 @@ jobs:
           fi
 
           if [ "$EXPECTED_DLC_COUNT" -gt 0 ]; then
-            test -n "$DLC_FOLDER_URL" || { echo "Missing required secret: SONIC_SHADOW_GENS_DLC_FOLDER_URL"; exit 1; }
+            test -n "$DLC_FOLDER_URL" || { echo "Missing required secret: DLC_FOLDER_URL"; exit 1; }
             "$RUNNER_TEMP/nx-venv/bin/gdown" --folder "$DLC_FOLDER_URL" -O "$DLC_DIR"
 
             DLC_COUNT="$(find "$DLC_DIR" -type f -iname '*.nsp' | wc -l | tr -d ' ')"
             echo "DLC NSP files found: $DLC_COUNT"
             test "$DLC_COUNT" = "$EXPECTED_DLC_COUNT" || {
-              echo "Expected $EXPECTED_DLC_COUNT DLC NSP files (Modern Sonic Adventure Legacy Skin & Classic Sonic Jam Legacy Skin), found $DLC_COUNT."
+              echo "Expected $EXPECTED_DLC_COUNT DLC NSP files, found $DLC_COUNT."
               exit 1
             }
             find "$DLC_DIR" -type f -iname '*.nsp' -exec cp {} "$GAME_DIR/" \;
@@ -210,6 +218,17 @@ jobs:
           ls -lh "$GAME_DIR"
           df -h /
 
+      - name: Add Frame rate and Frame generation rows to Sonic Generations
+        if: ${{ inputs.fps_row }}
+        working-directory: nxnative
+        run: |
+          set -eu
+          F="dm/games/01005EA01C0FC001/game.tsv"
+          test -f "$F" || { echo "::warning::$F not found, skipping the frame rate rows."; exit 0; }
+          if grep -q '^fps_target' "$F"; then echo "fps_target already set:"; grep '^fps_target' "$F"; exit 0; fi
+          printf 'fps_target\t60\n' >> "$F"
+          echo "Added fps_target 60 to $F"
+
       - name: Build unsigned Sonic Generations IPA (program 1 only, no Shadow Generations)
         working-directory: nxnative
         env:
@@ -217,7 +236,15 @@ jobs:
           ROMFS_MODE: ${{ inputs.romfs_mode }}
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/nx-venv/bin/python" scripts/build_ipa_from_nsp.py "$RUNNER_TEMP/sonic_shadow_gens" -k "$RUNNER_TEMP/prod.keys" --allow-other-metal --program 1 --romfs "$ROMFS_MODE" --keep-extracted -o "$RUNNER_TEMP/Sonic-Generations.ipa"
+          "$RUNNER_TEMP/nx-venv/bin/python" scripts/build_ipa_from_nsp.py "$RUNNER_TEMP/sonic_shadow_gens" -k "$RUNNER_TEMP/prod.keys" --allow-other-metal --program 1 --romfs "$ROMFS_MODE" --keep-extracted -o "$RUNNER_TEMP/Sonic-Generations.ipa" 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Show whether the 60 fps patch matched
+        if: always()
+        run: |
+          set +e +o pipefail
+          echo "=== Lines about the frame rate patch and any red lines ==="
+          grep -n -i -E "frame wait|fps_60|native frame|\[RED\]" "$RUNNER_TEMP/build.log" | head -40
+          echo "=== end ==="
 
       - name: Report build results
         if: always()

@@ -173,20 +173,23 @@ jobs:
             return 1
           }
 
-          for name in BASE_URL PROD_KEYS; do
-            test -n "${!name}" || { echo "Missing required secret: $name"; exit 1; }
+          for name in BASE_URL UPDATE_URL PROD_KEYS; do
+            if [ -z "${!name}" ]; then
+              echo "Missing required secret: $name"
+              if [ "$name" = "UPDATE_URL" ]; then
+                echo "Add the secret SONIC_SHADOW_GENS_UPDATE_NSP_URL (link to your 1.01 update NSP)."
+                echo "Without the update the game profile and the 60 fps fix do not apply."
+              fi
+              exit 1
+            fi
           done
 
           fetch "$BASE_URL" "$GAME_DIR/Sonic_Shadow_Gens_Base.nsp"
 
           EXPECTED_TOTAL=1
-          if [ -n "$UPDATE_URL" ]; then
-            fetch "$UPDATE_URL" "$GAME_DIR/Sonic_Shadow_Gens_Update.nsp"
-            test -s "$GAME_DIR/Sonic_Shadow_Gens_Update.nsp"
-            EXPECTED_TOTAL=2
-          else
-            echo "No update URL provided, building base game only."
-          fi
+          fetch "$UPDATE_URL" "$GAME_DIR/Sonic_Shadow_Gens_Update.nsp"
+          test -s "$GAME_DIR/Sonic_Shadow_Gens_Update.nsp"
+          EXPECTED_TOTAL=2
 
           if [ "$EXPECTED_DLC_COUNT" -gt 0 ]; then
             test -n "$DLC_FOLDER_URL" || { echo "Missing required secret: DLC_FOLDER_URL"; exit 1; }

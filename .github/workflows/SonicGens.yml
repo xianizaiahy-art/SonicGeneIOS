@@ -239,6 +239,18 @@ jobs:
           test -s "$RUNNER_TEMP/icon.jpg"
           ls -l "$RUNNER_TEMP/icon.jpg"
 
+      - name: Add the DLC on/off switch to the launcher
+        if: ${{ inputs.install_dlc }}
+        working-directory: nxnative
+        run: |
+          set -eu
+          F="dm/games/settings.tsv"
+          test -f "$F" || { echo "::warning::$F not found, skipping the DLC switch."; exit 0; }
+          grep -q '^DM_AOC_OWNED' "$F" && { echo "DLC row already there."; exit 0; }
+          [ -n "$(tail -c1 "$F")" ] && printf '\n' >> "$F"
+          printf 'DM_AOC_OWNED\ttoggle\t1/0\t1\talways\tGame\tDLC (Modern and Classic skin)\tTurns the installed add-on content on or off.\tlevel=basic\n' >> "$F"
+          tail -n 2 "$F"
+
       - name: Build unsigned Sonic Generations IPA (program 1 only, no Shadow Generations)
         working-directory: nxnative
         env:
